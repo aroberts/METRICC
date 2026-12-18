@@ -127,7 +127,7 @@ function readUsageRetryConfig(cfg) {
 function readConfig() {
   try {
     if (!existsSync(CONFIG_PATH)) {
-      return { columns: ALL_COLUMNS.filter((id) => SECTION_DEFAULTS[id] !== false), layout: "vertical", resetTimeFormat: "relative", costThresholds: [0.25, 1], extraUsageThresholds: [50, 75], extraUsageLabel: "Extra Usage", extraUsageFormat: "dollars", monthProgress: false, monthProgressMargin: 10, monthProgressPrefix: "↕", monthProgressSuffix: "", sevenDayProgress: false, sevenDayProgressMargin: 10, sevenDayProgressPrefix: "↕", sevenDayProgressSuffix: "", usage: readUsageRetryConfig({}) };
+      return { columns: ALL_COLUMNS.filter((id) => SECTION_DEFAULTS[id] !== false), layout: "vertical", resetTimeFormat: "relative", costThresholds: [0.25, 1], extraUsageThresholds: [50, 75], extraUsageLabel: "Extra Usage", extraUsageFormat: "dollars", personalOrgLabel: "personal", monthProgress: false, monthProgressMargin: 10, monthProgressPrefix: "↕", monthProgressSuffix: "", sevenDayProgress: false, sevenDayProgressMargin: 10, sevenDayProgressPrefix: "↕", sevenDayProgressSuffix: "", usage: readUsageRetryConfig({}) };
     }
     const cfg = parseJsonc(readFileSync(CONFIG_PATH, "utf-8"));
     const enabled = ALL_COLUMNS.filter((id) => {
@@ -146,6 +146,7 @@ function readConfig() {
       : [50, 75];
     const extraUsageLabel = typeof cfg.extraUsageLabel === "string" && cfg.extraUsageLabel ? cfg.extraUsageLabel : "Extra Usage";
     const extraUsageFormat = cfg.extraUsageFormat === "percent" ? "percent" : "dollars";
+    const personalOrgLabel = typeof cfg.personalOrgLabel === "string" && cfg.personalOrgLabel ? cfg.personalOrgLabel : "personal";
     const sevenDayProgress = cfg["7d Progress"] === true || cfg["7d Progress"] === "adaptive"
       ? cfg["7d Progress"] : false;
     const sevenDayProgressMargin = typeof cfg["7dProgressMargin"] === "number" && cfg["7dProgressMargin"] >= 0
@@ -158,9 +159,9 @@ function readConfig() {
       ? cfg.monthProgressMargin : 10;
     const monthProgressPrefix = typeof cfg.monthProgressPrefix === "string" ? cfg.monthProgressPrefix : "↕";
     const monthProgressSuffix = typeof cfg.monthProgressSuffix === "string" ? cfg.monthProgressSuffix : "";
-    return { columns: enabled.length > 0 ? enabled : ALL_COLUMNS, layout, resetTimeFormat, costThresholds, extraUsageThresholds, extraUsageLabel, extraUsageFormat, monthProgress, monthProgressMargin, monthProgressPrefix, monthProgressSuffix, sevenDayProgress, sevenDayProgressMargin, sevenDayProgressPrefix, sevenDayProgressSuffix, usage: readUsageRetryConfig(cfg) };
+    return { columns: enabled.length > 0 ? enabled : ALL_COLUMNS, layout, resetTimeFormat, costThresholds, extraUsageThresholds, extraUsageLabel, extraUsageFormat, personalOrgLabel, monthProgress, monthProgressMargin, monthProgressPrefix, monthProgressSuffix, sevenDayProgress, sevenDayProgressMargin, sevenDayProgressPrefix, sevenDayProgressSuffix, usage: readUsageRetryConfig(cfg) };
   } catch {
-    return { columns: ALL_COLUMNS.filter((id) => SECTION_DEFAULTS[id] !== false), layout: "vertical", resetTimeFormat: "relative", costThresholds: [0.25, 1], extraUsageThresholds: [50, 75], extraUsageLabel: "Extra Usage", extraUsageFormat: "dollars", monthProgress: false, monthProgressMargin: 10, monthProgressPrefix: "↕", monthProgressSuffix: "", sevenDayProgress: false, sevenDayProgressMargin: 10, sevenDayProgressPrefix: "↕", sevenDayProgressSuffix: "", usage: readUsageRetryConfig({}) };
+    return { columns: ALL_COLUMNS.filter((id) => SECTION_DEFAULTS[id] !== false), layout: "vertical", resetTimeFormat: "relative", costThresholds: [0.25, 1], extraUsageThresholds: [50, 75], extraUsageLabel: "Extra Usage", extraUsageFormat: "dollars", personalOrgLabel: "personal", monthProgress: false, monthProgressMargin: 10, monthProgressPrefix: "↕", monthProgressSuffix: "", sevenDayProgress: false, sevenDayProgressMargin: 10, sevenDayProgressPrefix: "↕", sevenDayProgressSuffix: "", usage: readUsageRetryConfig({}) };
   }
 }
 
@@ -537,27 +538,33 @@ function readOrgCache() {
   }
 }
 
-function writeOrgCache(name) {
+// personal: true means the account has no real org.
+function writeOrgCache(name, personal) {
   try {
     const dir = dirname(ORG_CACHE_PATH);
     if (!existsSync(dir)) mkdirSync(dir, { recursive: true });
-    writeFileSync(ORG_CACHE_PATH, JSON.stringify({ timestamp: Date.now(), name }));
+    writeFileSync(ORG_CACHE_PATH, JSON.stringify({ timestamp: Date.now(), name, personal }));
   } catch { /* ignore */ }
 }
 
+// { name, personal }. name null with personal false means the org is unknown
+// (no cache and the lookup failed).
 async function getOrganization() {
   const cached = readOrgCache();
-  if (cached && Date.now() - cached.timestamp < ORG_CACHE_TTL_MS) return cached.name;
+  // Entries without `personal` predate it: their null name is ambiguous, so refetch.
+  const known = cached && (cached.name != null || cached.personal != null);
+  const fallback = { name: known ? cached.name : null, personal: known ? !!cached.personal : false };
+  if (known && Date.now() - cached.timestamp < ORG_CACHE_TTL_MS) return fallback;
 
   const creds = await getValidCredentials();
-  if (!creds) return cached?.name ?? null;
+  if (!creds) return fallback;
 
   const account = await fetchOAuthJson(creds.accessToken, "/api/oauth/account");
-  if (account.status !== 200 || !account.body) return cached?.name ?? null;
+  if (account.status !== 200 || !account.body) return fallback;
 
   const name = pickOrgName(account.body);
-  writeOrgCache(name);
-  return name;
+  writeOrgCache(name, name == null);
+  return { name, personal: name == null };
 }
 
 // ── Version Check (npm registry) ─────────────────────────────────────────────
@@ -1002,17 +1009,17 @@ function render(usage, usageStale, transcript, contextPct, modelId, version, lat
   }
 
   const layout = config.layout || "vertical";
-  const blankLine = `\n${c.reset}\u200B`;
   let output;
 
-  // Organization header — bracketed org name above the columns. For
-  // personal-only accounts (or while the org lookup is cold) we still emit the
-  // row, blanked with a zero-width space, so the statusline's line count stays
-  // invariant. A variable height here desyncs the rows Claude Code reserves
-  // from the rows we actually draw, pushing the input off the `>` caret.
-  const orgHeader = (show("Organization") && organization)
-    ? `${c.reset}${c.slate600}[${organization}]${c.reset}\n`
-    : `${c.reset}\u200B\n`;
+  // Organization header — bracketed org name above the columns:
+  // personalOrgLabel for an account with no org, "-" while the org is unknown.
+  // The row always carries visible text. Claude Code trims whitespace-only
+  // lines and escapes zero-width characters, and a variable height desyncs the
+  // rows Claude Code reserves from the rows we draw, pushing the input off the
+  // `>` caret.
+  const orgHeader = show("Organization")
+    ? `${c.reset}${c.slate600}[${organization || "-"}]${c.reset}\n`
+    : "";
 
   if (layout === "horizontal") {
     // ── Horizontal: single row with "label value" cells ──
@@ -1052,7 +1059,7 @@ function render(usage, usageStale, transcript, contextPct, modelId, version, lat
 
   if (line3.length > 0) {
     const line3Sep = ` ${pipe} `;
-    output += blankLine + "\n" + c.reset + line3.join(line3Sep);
+    output += "\n" + c.reset + line3.join(line3Sep);
   }
 
   // Agent detail tree
@@ -1074,7 +1081,9 @@ function render(usage, usageStale, transcript, contextPct, modelId, version, lat
     output += "\n" + agentLines.join("\n");
   }
 
-  return (output + blankLine + "\n").replace(/ /g, "\u00A0");
+  // Bottom spacer: a dim dot, since Claude Code drops whitespace-only lines.
+  const spacer = `\n${c.reset}${c.dim}${c.slate600}·${c.reset}`;
+  return (output + spacer + "\n").replace(/ /g, "\u00A0");
 }
 
 // ── Main ───────────────────────────────────────────────────────────────────────
@@ -1092,14 +1101,15 @@ async function main() {
 
   // Run usage API, transcript parsing, version check, and org lookup concurrently
   const needOrg = config.columns.includes("Organization");
-  const [usageResult, transcript, latestVersion, organization] = await Promise.all([
+  const [usageResult, transcript, latestVersion, org] = await Promise.all([
     getUsage(config.usage),
     parseTranscript(stdin.transcript_path),
     getLatestVersion(),
-    needOrg ? getOrganization() : Promise.resolve(null),
+    needOrg ? getOrganization() : Promise.resolve({ name: null, personal: false }),
   ]);
+  const organization = org.name ?? (org.personal ? config.personalOrgLabel : null);
 
-  // render() owns its trailing newline (… + blankLine + "\n"); write it
+  // render() owns its trailing newline (… + spacer + "\n"); write it
   // directly so console.log doesn't silently append a second one and add a
   // stray blank line below the statusline.
   process.stdout.write(render(usageResult.data, usageResult.stale, transcript, contextPct, modelId, version, latestVersion, stdin.cost, stdin, config, organization));
